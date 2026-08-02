@@ -1,405 +1,339 @@
 #!/usr/bin/env python3
+
 import argparse
 import ipaddress
 import socket
 import sys
-from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+import time
+from typing import Dict, List, Optional, Tuple
 
 import requests
+import urllib3
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
-class OmadaApiError(RuntimeError):
+class OmadaAPIError(Exception):
     pass
 
 
-@dataclass
-class ClientRecord:
-    site_id: str
-    mac: str
-    ip: str
-    name: str
+class OmadaClient:
+    def __init__(
+        self,
+        base_url: str,
+        omadac_id: str,
+        client_id: str,
+        client_secret: str,
+        verify_ssl: bool = True,
+        timeout: int = 20,
+        debug: bool = False,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.omadac_id = omadac_id
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.verify_ssl = verify_ssl
+        self.timeout = timeout
+        self.debug = debug
+        self.session = requests.Session()
+        self.session.verify = verify_ssl
+        self.access_token = None
+
+    def _log(self, msg: str):
+        if self.debug:
+            print(f"DEBUG {msg}", file=sys.stderr)
+
+    def _request(self, method: str, path: str, **kwargs):
+        url = f"{self.base_url}{path}"
+        headers = kwargs.pop("headers", {})
+        headers.setdefault("Content-Type", "application/json")
+        if self.access_token:
+            headers["Authorization"] = f"AccessToken={self.access_token}"
+
+        self._log(f"{method} {url}")
+        if "json" in kwargs:
+            self._log(f"payload={kwargs['json']}")
+
+        resp = self.session.request(
+            method,
+            url,
+            headers=headers,
+            timeout=self.timeout,
+            **kwargs,
+        )
+
+        self._log(f"status={resp.status_code}")
+        if resp.text:
+            preview = resp.text[:500].replace("\n", "\\n")
+            self._log(f"response={preview}")
+
+        resp.raise_for_status()
+
+        if not resp.text.strip():
+            return {}
+
+        data = resp.json()
+
+        if isinstance(data, dict) and data.get("errorCode", 0) != 0:
+            raise OmadaAPIError(
+                f"Omada API error {data.get('errorCode')}: {data.get('msg', 'unknown error')}"
+            )
+
+        return data
+
+    def authenticate(self):
+        data = self._request(
+            "POST",
+            "/openapi/authorize/token?grant_type=client_credentials",
+            json={
+                "omadacId": self.omadac_id,
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+            },
+        )
+        self.access_token = data["result"]["accessToken"]
+
+    def get_sites(self) -> List[Dict]:
+        data = self._request(
+            "GET",
+            f"/openapi/v1/{self.omadac_id}/sites?page=1&pageSize=1000",
+        )
+        return data["result"]["data"]
+
+    def get_clients_page(self, site_id: str, page: int = 1, page_size: int = 1000) -> Dict:
+        candidate_paths = [
+            f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients?page={page}&pageSize={page_size}",
+            f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/list?page={page}&pageSize={page_size}",
+        ]
+
+        last_error = None
+        for path in candidate_paths:
+            try:
+                return self._request("GET", path)
+            except Exception as e:
+                last_error = e
+
+        raise OmadaAPIError(
+            f"Could not retrieve clients for site {site_id}. "
+            f"Checked known endpoint variants. Last error: {last_error}"
+        )
+
+    def get_all_clients(self, site_id: str) -> List[Dict]:
+        clients = []
+        page = 1
+        page_size = 1000
+
+        while True:
+            data = self.get_clients_page(site_id, page=page, page_size=page_size)
+            result = data.get("result", {})
+            page_clients = result.get("data", [])
+            clients.extend(page_clients)
+
+            total_rows = result.get("totalRows", len(page_clients))
+            current_page = result.get("currentPage", page)
+            current_size = result.get("currentSize", len(page_clients))
+
+            if not page_clients:
+                break
+            if len(clients) >= total_rows:
+                break
+            if current_size == 0:
+                break
+
+            page = current_page + 1
+
+        return clients
+
+    def get_client_by_mac(self, site_id: str, mac: str) -> Optional[Dict]:
+        clients = self.get_all_clients(site_id)
+        mac_norm = normalize_mac(mac)
+        for client in clients:
+            cmac = client.get("mac") or client.get("clientMac")
+            if cmac and normalize_mac(cmac) == mac_norm:
+                return client
+        return None
+
+    def rename_client(self, site_id: str, client_mac: str, new_name: str):
+        candidates = [
+            ("PATCH", f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/{client_mac}/name", {"name": new_name}),
+            ("PUT",   f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/{client_mac}/name", {"name": new_name}),
+            ("POST",  f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/{client_mac}/name", {"name": new_name}),
+            ("PATCH", f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/name", {"mac": client_mac, "name": new_name}),
+            ("PUT",   f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/name", {"mac": client_mac, "name": new_name}),
+            ("POST",  f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/name", {"mac": client_mac, "name": new_name}),
+            ("PATCH", f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/{client_mac}", {"name": new_name}),
+            ("PUT",   f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/{client_mac}", {"name": new_name}),
+            ("PATCH", f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/{client_mac}", {"customName": new_name}),
+            ("PUT",   f"/openapi/v1/{self.omadac_id}/sites/{site_id}/clients/{client_mac}", {"customName": new_name}),
+        ]
+
+        last_error = None
+        for method, path, payload in candidates:
+            try:
+                result = self._request(method, path, json=payload)
+                return method, path, payload, result
+            except Exception as e:
+                last_error = e
+                self._log(f"failed {method} {path} payload={payload} err={e}")
+
+        raise OmadaAPIError(
+            f"Could not update client name for client {client_mac} in site {site_id}. "
+            f"Last error: {last_error}"
+        )
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Sync Omada client names from reverse DNS")
-    parser.add_argument("--url", required=True, help="Base Omada URL, e.g. https://localhost:8043")
-    parser.add_argument("--omadac-id", required=True, help="Omada controller ID")
-    parser.add_argument("--client-id", required=True, help="OpenAPI client ID")
-    parser.add_argument("--client-secret", required=True, help="OpenAPI client secret")
-    parser.add_argument("--site", action="append", dest="sites", default=[], help="Site ID to process (repeatable)")
-    parser.add_argument("--timeout", type=float, default=20.0, help="HTTP timeout in seconds")
-    parser.add_argument("--insecure", action="store_true", help="Disable TLS verification")
-    parser.add_argument("--dry-run", action="store_true", help="Do not apply changes")
-    return parser.parse_args()
-
-
-def ensure_scheme(url: str) -> str:
-    if url.startswith("http://") or url.startswith("https://"):
-        return url.rstrip("/")
-    return f"https://{url.strip('/') }"
+def normalize_name(name: str) -> str:
+    return (name or "").strip().rstrip(".").lower()
 
 
 def normalize_mac(mac: str) -> str:
-    return mac.lower().replace("-", ":")
+    return (mac or "").replace("-", ":").strip().lower()
 
 
-def response_payload(resp: requests.Response) -> Dict[str, Any]:
+def rdns_lookup(ip: str) -> Optional[str]:
     try:
-        payload = resp.json()
-    except ValueError as exc:
-        raise OmadaApiError(f"Non-JSON API response from {resp.request.method} {resp.request.url}") from exc
-
-    if resp.status_code >= 400:
-        msg = payload.get("msg") or payload.get("message") or resp.text
-        raise OmadaApiError(f"HTTP {resp.status_code} from {resp.request.url}: {msg}")
-
-    if isinstance(payload, dict):
-        error_code = payload.get("errorCode")
-        if error_code not in (None, 0, "0"):
-            raise OmadaApiError(
-                f"API error from {resp.request.url}: code={error_code}, msg={payload.get('msg') or payload.get('message') or 'unknown'}"
-            )
-        result = payload.get("result")
-        if isinstance(result, dict) and result.get("errorCode") not in (None, 0, "0"):
-            raise OmadaApiError(
-                f"API error from {resp.request.url}: code={result.get('errorCode')}, msg={result.get('msg') or result.get('message') or 'unknown'}"
-            )
-    return payload if isinstance(payload, dict) else {"result": payload}
+        host, _, _ = socket.gethostbyaddr(ip)
+        return host.rstrip(".")
+    except Exception:
+        return None
 
 
-def extract_list(obj: Any) -> List[Dict[str, Any]]:
-    if isinstance(obj, list):
-        return [x for x in obj if isinstance(x, dict)]
-    if not isinstance(obj, dict):
-        return []
-
-    for key in ("data", "list", "items", "clients", "siteList"):
-        value = obj.get(key)
-        if isinstance(value, list):
-            return [x for x in value if isinstance(x, dict)]
-        if isinstance(value, dict):
-            nested = extract_list(value)
-            if nested:
-                return nested
-
-    result = obj.get("result")
-    if isinstance(result, (dict, list)):
-        nested = extract_list(result)
-        if nested:
-            return nested
-
-    return []
+def is_usable_ip(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+        return not (addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified)
+    except ValueError:
+        return False
 
 
-def request_first_success(
-    session: requests.Session,
-    method: str,
-    url_base: str,
-    endpoint_candidates: Sequence[str],
-    *,
-    headers: Optional[Dict[str, str]] = None,
-    timeout: float,
-    verify: bool,
-    json_payloads: Optional[Iterable[Dict[str, Any]]] = None,
-    data_payloads: Optional[Iterable[Dict[str, Any]]] = None,
-) -> Tuple[Dict[str, Any], str]:
-    json_payloads = list(json_payloads or [None])
-    data_payloads = list(data_payloads or [None])
-    errors: List[str] = []
-
-    for endpoint in endpoint_candidates:
-        url = f"{url_base}{endpoint}"
-        for json_payload in json_payloads:
-            for data_payload in data_payloads:
-                try:
-                    resp = session.request(
-                        method=method,
-                        url=url,
-                        headers=headers,
-                        json=json_payload,
-                        data=data_payload,
-                        timeout=timeout,
-                        verify=verify,
-                    )
-                    payload = response_payload(resp)
-                    return payload, endpoint
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"{endpoint}: {exc}")
-    raise OmadaApiError("All endpoint patterns failed:\n- " + "\n- ".join(errors))
+def extract_client_identity(client: Dict) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    mac = client.get("mac") or client.get("clientMac")
+    client_id = mac or client.get("clientId") or client.get("id")
+    ip = client.get("ip") or client.get("ipAddress")
+    current_name = (
+        client.get("name")
+        or client.get("customName")
+        or client.get("hostname")
+        or client.get("clientName")
+        or ""
+    )
+    return client_id, ip, current_name, mac
 
 
-def authenticate(
-    session: requests.Session,
-    base_url: str,
-    omadac_id: str,
-    client_id: str,
-    client_secret: str,
-    timeout: float,
-    verify: bool,
-) -> str:
-    auth_endpoints = (
-        "/openapi/authorize/token",
-        f"/openapi/v1/{omadac_id}/authorize/token",
-        "/openapi/v1/authorize/token",
+def main():
+    parser = argparse.ArgumentParser(description="Sync Omada client names from reverse DNS.")
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--omadac-id", required=True)
+    parser.add_argument("--client-id", required=True)
+    parser.add_argument("--client-secret", required=True)
+    parser.add_argument("--site", action="append")
+    parser.add_argument("--insecure", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--fqdn", action="store_true")
+    parser.add_argument("--sleep", type=float, default=0.0)
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args()
+
+    api = OmadaClient(
+        base_url=args.url,
+        omadac_id=args.omadac_id,
+        client_id=args.client_id,
+        client_secret=args.client_secret,
+        verify_ssl=not args.insecure,
+        debug=args.debug,
     )
 
-    token_payloads = [
-        {"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret},
-        {"grantType": "client_credentials", "clientId": client_id, "clientSecret": client_secret},
-        {"grant_type": "client_credentials", "omadacId": omadac_id, "client_id": client_id, "client_secret": client_secret},
-        {"grantType": "client_credentials", "omadacId": omadac_id, "clientId": client_id, "clientSecret": client_secret},
-    ]
+    try:
+        api.authenticate()
+        sites = api.get_sites()
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
 
-    payload, used_endpoint = request_first_success(
-        session,
-        "POST",
-        base_url,
-        auth_endpoints,
-        timeout=timeout,
-        verify=verify,
-        json_payloads=token_payloads,
-        data_payloads=token_payloads,
-    )
+    wanted_sites = set(args.site or [])
+    changed = 0
+    checked = 0
 
-    token = (
-        payload.get("accessToken")
-        or payload.get("access_token")
-        or payload.get("token")
-        or (payload.get("result") or {}).get("accessToken")
-        or (payload.get("result") or {}).get("access_token")
-        or (payload.get("result") or {}).get("token")
-    )
-    if not token:
-        raise OmadaApiError(f"Auth endpoint {used_endpoint} returned no access token")
-    return str(token)
+    for site in sites:
+        site_id = site.get("siteId")
+        site_name = site.get("name", "")
 
-
-def get_sites(
-    session: requests.Session,
-    base_url: str,
-    omadac_id: str,
-    token: str,
-    selected_sites: Sequence[str],
-    timeout: float,
-    verify: bool,
-) -> List[str]:
-    if selected_sites:
-        return [s for s in selected_sites if s]
-
-    headers = {"Authorization": "Bearer " + token, "AccessToken": token}
-    endpoints = (
-        f"/openapi/v1/{omadac_id}/sites?page=1&pageSize=1000",
-        f"/openapi/v1/{omadac_id}/sites",
-        f"/openapi/v1/{omadac_id}/site?page=1&pageSize=1000",
-    )
-    payload, _ = request_first_success(
-        session,
-        "GET",
-        base_url,
-        endpoints,
-        headers=headers,
-        timeout=timeout,
-        verify=verify,
-    )
-
-    sites = []
-    for site in extract_list(payload):
-        site_id = site.get("siteId") or site.get("id") or site.get("site_id")
-        if site_id:
-            sites.append(str(site_id))
-
-    if not sites:
-        raise OmadaApiError("No sites found")
-    return sites
-
-
-def get_clients(
-    session: requests.Session,
-    base_url: str,
-    omadac_id: str,
-    token: str,
-    site_id: str,
-    timeout: float,
-    verify: bool,
-) -> List[ClientRecord]:
-    headers = {"Authorization": "Bearer " + token, "AccessToken": token}
-    endpoints = (
-        f"/openapi/v1/{omadac_id}/sites/{site_id}/clients?page=1&pageSize=1000",
-        f"/openapi/v1/{omadac_id}/sites/{site_id}/clients",
-    )
-    payload, _ = request_first_success(
-        session,
-        "GET",
-        base_url,
-        endpoints,
-        headers=headers,
-        timeout=timeout,
-        verify=verify,
-    )
-
-    clients: List[ClientRecord] = []
-    for item in extract_list(payload):
-        mac = item.get("mac") or item.get("macAddress") or item.get("macAddr")
-        ip = item.get("ip") or item.get("ipAddress")
-        if not mac or not ip:
+        if wanted_sites and site_name not in wanted_sites:
             continue
 
-        name = (
-            item.get("name")
-            or item.get("clientName")
-            or item.get("hostname")
-            or item.get("hostName")
-            or ""
-        )
-        clients.append(ClientRecord(site_id=site_id, mac=normalize_mac(str(mac)), ip=str(ip), name=str(name)))
+        print(f"== Site: {site_name} ({site_id}) ==")
 
-    return clients
+        try:
+            clients = api.get_all_clients(site_id)
+        except Exception as e:
+            print(f"  ERROR: failed to get clients: {e}")
+            continue
 
+        for client in clients:
+            _client_id, ip, current_name, mac = extract_client_identity(client)
 
-def lookup_ptr(ip: str) -> Optional[str]:
-    try:
-        ipaddress.ip_address(ip)
-    except ValueError:
-        return None
+            if not mac or not ip or not is_usable_ip(ip):
+                continue
 
-    try:
-        ptr_name, _, _ = socket.gethostbyaddr(ip)
-    except (socket.herror, socket.gaierror, OSError):
-        return None
+            checked += 1
 
-    ptr_name = ptr_name.rstrip(".").strip()
-    return ptr_name or None
+            ptr = rdns_lookup(ip)
+            if not ptr:
+                print(f"  SKIP {ip:<15} no PTR")
+                continue
 
+            desired = ptr if args.fqdn else ptr.split(".")[0]
+            if not desired:
+                print(f"  SKIP {ip:<15} PTR empty")
+                continue
 
-def rename_client(
-    session: requests.Session,
-    base_url: str,
-    omadac_id: str,
-    token: str,
-    site_id: str,
-    mac: str,
-    new_name: str,
-    timeout: float,
-    verify: bool,
-) -> str:
-    headers = {"Authorization": "Bearer " + token, "AccessToken": token}
-    endpoints = (
-        f"/openapi/v1/{omadac_id}/sites/{site_id}/clients/{mac}",
-        f"/openapi/v1/{omadac_id}/sites/{site_id}/clients/{mac}/name",
-        f"/openapi/v1/{omadac_id}/sites/{site_id}/clients/name",
-        f"/openapi/v1/{omadac_id}/sites/{site_id}/clients",
-    )
-    payloads = [
-        {"name": new_name},
-        {"clientName": new_name},
-        {"mac": mac, "name": new_name},
-        {"mac": mac, "clientName": new_name},
-    ]
+            if normalize_name(current_name) == normalize_name(desired):
+                print(f"  OK   {ip:<15} {current_name}")
+                continue
 
-    _, used_endpoint = request_first_success(
-        session,
-        "PUT",
-        base_url,
-        endpoints,
-        headers=headers,
-        timeout=timeout,
-        verify=verify,
-        json_payloads=payloads,
-    )
-    return used_endpoint
+            print(f"  CHG  {ip:<15} '{current_name}' -> '{desired}'")
 
+            if args.dry_run:
+                continue
 
-def build_client_index(clients: Sequence[ClientRecord]) -> Dict[Tuple[str, str], ClientRecord]:
-    return {(client.site_id, normalize_mac(client.mac)): client for client in clients}
+            try:
+                method, path, payload, _result = api.rename_client(site_id, mac, desired)
+                if args.sleep > 0:
+                    time.sleep(args.sleep)
 
-
-def main() -> int:
-    args = parse_args()
-    base_url = ensure_scheme(args.url)
-    verify = not args.insecure
-
-    if args.insecure:
-        requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
-
-    session = requests.Session()
-
-    try:
-        token = authenticate(
-            session,
-            base_url,
-            args.omadac_id,
-            args.client_id,
-            args.client_secret,
-            args.timeout,
-            verify,
-        )
-        print("Authenticated successfully")
-
-        sites = get_sites(session, base_url, args.omadac_id, token, args.sites, args.timeout, verify)
-        print(f"Processing {len(sites)} site(s): {', '.join(sites)}")
-
-        total_clients = 0
-        rename_attempts = 0
-        rename_confirmed = 0
-
-        for site_id in sites:
-            clients = get_clients(session, base_url, args.omadac_id, token, site_id, args.timeout, verify)
-            total_clients += len(clients)
-
-            for client in clients:
-                ptr_name = lookup_ptr(client.ip)
-                if not ptr_name:
-                    continue
-                if client.name == ptr_name:
+                refreshed = api.get_client_by_mac(site_id, mac)
+                if not refreshed:
+                    print(f"  ERR  {ip:<15} renamed via {method} {path} but client could not be re-read")
                     continue
 
-                rename_attempts += 1
-                print(f"[{site_id}] {client.mac} {client.ip}: '{client.name}' -> '{ptr_name}'")
+                refreshed_name = (
+                    refreshed.get("name")
+                    or refreshed.get("customName")
+                    or refreshed.get("hostname")
+                    or refreshed.get("clientName")
+                    or ""
+                )
 
-                if args.dry_run:
-                    continue
-
-                try:
-                    endpoint = rename_client(
-                        session,
-                        base_url,
-                        args.omadac_id,
-                        token,
-                        site_id,
-                        client.mac,
-                        ptr_name,
-                        args.timeout,
-                        verify,
+                if normalize_name(refreshed_name) == normalize_name(desired):
+                    changed += 1
+                    print(f"  REN  {ip:<15} confirmed via {method} {path}")
+                else:
+                    print(
+                        f"  ERR  {ip:<15} write accepted via {method} {path} "
+                        f"but name is still '{refreshed_name}'"
                     )
-                    refreshed_clients = get_clients(
-                        session,
-                        base_url,
-                        args.omadac_id,
-                        token,
-                        site_id,
-                        args.timeout,
-                        verify,
-                    )
-                    refreshed = build_client_index(refreshed_clients).get((site_id, normalize_mac(client.mac)))
-                    if refreshed and refreshed.name == ptr_name:
-                        rename_confirmed += 1
-                        print(f"  Renamed successfully via {endpoint}")
-                    else:
-                        refreshed_name = refreshed.name if refreshed else "<missing>"
-                        print(f"  Rename not confirmed (current: '{refreshed_name}')")
-                except Exception as exc:  # noqa: BLE001
-                    print(f"  Rename failed: {exc}")
+                    if args.debug:
+                        print(f"DEBUG payload={payload}", file=sys.stderr)
 
-        print(
-            f"Done. Clients seen: {total_clients}, rename candidates: {rename_attempts}, "
-            f"renames confirmed: {rename_confirmed}, dry_run={args.dry_run}"
-        )
-        return 0
-    except Exception as exc:  # noqa: BLE001
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+            except Exception as e:
+                print(f"  ERR  {ip:<15} update failed: {e}")
+
+    print()
+    print(f"Checked: {checked}")
+    print(f"Confirmed changed: {changed}")
+    if args.dry_run:
+        print("Mode: dry-run")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
