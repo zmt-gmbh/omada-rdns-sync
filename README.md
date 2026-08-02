@@ -46,6 +46,16 @@ Real run:
   --client-id YOUR_CLIENT_ID \
   --client-secret YOUR_CLIENT_SECRET \
   --insecure
+
+# Limit to specific sites (repeat --site):
+./omada_rdns_sync.py \
+  --url https://localhost:8043 \
+  --omadac-id YOUR_OMADAC_ID \
+  --client-id YOUR_CLIENT_ID \
+  --client-secret YOUR_CLIENT_SECRET \
+  --site SITE_ID_1 \
+  --site SITE_ID_2 \
+  --insecure
 ```
 
 ## Notes
